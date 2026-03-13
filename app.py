@@ -9,7 +9,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from advisor import get_strategy_summary
-from backtest import STRATEGIES, STRATEGY_COLORS, run_backtest, run_portfolio_simulation
+from backtest import STRATEGIES, STRATEGY_COLORS, run_backtest, run_portfolio_simulation, find_best_combination
 from data import (
     calculate_indicators,
     fetch_market_context,
@@ -519,6 +519,104 @@ with tab1:
                 ):
                     c_cols[i].metric(ticker, f"${val:,.0f}", f"{ret:+.1f}%",
                                      delta_color="normal" if ret >= 0 else "inverse")
+
+# ════════════════════════════════════════════════════════════════════════════════
+# Tab 1 – Best Combination Search
+# ════════════════════════════════════════════════════════════════════════════════
+with tab1:
+    st.markdown("---")
+    st.subheader("🔍 最佳買賣策略組合")
+    st.caption(f"對所有選中的 {len(valid_tickers)} 支股票各跑 49 種組合，疊加平均報酬找出最穩定的配對。")
+
+    combo_btn = st.button("🚀 開始搜尋最佳組合", key="combo_btn")
+
+    _combo_cache_key = tuple(sorted(valid_tickers))
+    if combo_btn:
+        st.session_state.pop("combo_all_results", None)
+
+    if combo_btn or (
+        st.session_state.get("combo_all_results") and
+        st.session_state.get("combo_cache_key") == _combo_cache_key
+    ):
+        if combo_btn:
+            all_combo_results = {}
+            progress = st.progress(0, text="搜尋中…")
+            for idx, ticker in enumerate(valid_tickers):
+                progress.progress((idx + 1) / len(valid_tickers),
+                                  text=f"計算 {ticker}（{idx+1}/{len(valid_tickers)}）")
+                res = find_best_combination(all_data[ticker])
+                if res:
+                    all_combo_results[ticker] = res
+            progress.empty()
+            st.session_state["combo_all_results"] = all_combo_results
+            st.session_state["combo_cache_key"]   = _combo_cache_key
+        else:
+            all_combo_results = st.session_state["combo_all_results"]
+
+        if not all_combo_results:
+            st.warning("無法計算，請確認資料正常。")
+        else:
+            names = list(STRATEGIES.keys())
+
+            # ── 疊加平均熱力圖 ────────────────────────────────────────────────
+            avg_matrix = {}
+            for b in names:
+                for s in names:
+                    vals = [
+                        r["combo_matrix"].get((b, s), float("nan"))
+                        for r in all_combo_results.values()
+                    ]
+                    clean = [v for v in vals if not np.isnan(v)]
+                    avg_matrix[(b, s)] = float(np.mean(clean)) if clean else float("nan")
+
+            heat_data = [[avg_matrix.get((b, s), float("nan")) for s in names] for b in names]
+            heat_df   = pd.DataFrame(heat_data, index=names, columns=names)
+
+            # 找全局最佳
+            best_b, best_s = max(avg_matrix, key=lambda k: avg_matrix[k] if not np.isnan(avg_matrix[k]) else -999)
+            best_avg = avg_matrix[(best_b, best_s)]
+            avg_bh   = float(np.mean([r["buy_hold_return"] for r in all_combo_results.values()]))
+
+            st.success(f"**最佳組合：買入用「{best_b}」+ 賣出用「{best_s}」**")
+            mc1, mc2, mc3 = st.columns(3)
+            mc1.metric("平均報酬（最佳組合）", f"{best_avg:+.1f}%")
+            mc2.metric("買入持有平均",         f"{avg_bh:+.1f}%",
+                       f"{best_avg - avg_bh:+.1f}% 優於基準",
+                       delta_color="normal" if best_avg >= avg_bh else "inverse")
+            mc3.metric("分析股票數", f"{len(all_combo_results)} 支")
+
+            fig_heat = go.Figure(go.Heatmap(
+                z=heat_df.values,
+                x=names, y=names,
+                colorscale="RdYlGn",
+                text=[[f"{v:+.1f}%" if not np.isnan(v) else "" for v in row] for row in heat_df.values],
+                texttemplate="%{text}",
+                textfont={"size": 11},
+                colorbar=dict(title="平均報酬率%"),
+            ))
+            fig_heat.update_layout(
+                title=f"所有股票平均：買入策略（Y軸）× 賣出策略（X軸）",
+                xaxis_title="賣出策略", yaxis_title="買入策略",
+                height=450, plot_bgcolor="#0e1117", paper_bgcolor="#0e1117",
+                font_color="white", xaxis=dict(tickangle=-30),
+            )
+            st.plotly_chart(fig_heat, use_container_width=True)
+
+            # ── 各股明細（可展開） ────────────────────────────────────────────
+            with st.expander("📊 各股最佳組合明細"):
+                rows = []
+                for ticker, res in all_combo_results.items():
+                    rows.append({
+                        "股票":     ticker,
+                        "最佳買入策略": res["buy_strategy"],
+                        "最佳賣出策略": res["sell_strategy"],
+                        "報酬率":   f"{res['total_return']:+.1f}%",
+                        "買入持有": f"{res['buy_hold_return']:+.1f}%",
+                        "勝率":     f"{res['win_rate']:.1f}%",
+                        "最大回撤": f"{res['max_drawdown']:.1f}%",
+                    })
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
 
 # ════════════════════════════════════════════════════════════════════════════════
 # Tab 2: Portfolio Backtest

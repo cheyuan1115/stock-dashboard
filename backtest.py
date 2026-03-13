@@ -1,3 +1,4 @@
+from __future__ import annotations
 import pandas as pd
 import numpy as np
 
@@ -1629,6 +1630,72 @@ def _build_position_series(trades: list, df_index) -> pd.Series:
             current = events[ds]
         result.append(current)
     return pd.Series(result, index=df_index, dtype=bool)
+
+
+def _extract_entry_exit(position_series: pd.Series):
+    """從持倉布林 Series 提取進場（False→True）和出場（True→False）信號。"""
+    prev = position_series.shift(1).fillna(False).astype(bool)
+    buy_signal  = position_series & ~prev
+    sell_signal = ~position_series & prev
+    return buy_signal, sell_signal
+
+
+def find_best_combination(df: pd.DataFrame) -> dict | None:
+    """
+    窮舉所有策略的買入 × 賣出組合（N×N），找出報酬最高的配對。
+    回傳 best result dict，含 buy_strategy / sell_strategy / matrix。
+    """
+    if df is None or df.empty:
+        return None
+
+    df = df.copy().dropna(subset=["Close", "MA20"])
+    bh_full = (float(df["Close"].iloc[-1]) / float(df["Close"].iloc[0]) - 1) * 100
+
+    # ── 1. 取得每個策略的進 / 出場信號 ────────────────────────────────────────
+    strategy_signals = {}
+    for name, cfg in STRATEGIES.items():
+        try:
+            res = cfg["fn"](df, {})
+            pos = _build_position_series(res.get("trades", []), df.index)
+            buy_sig, sell_sig = _extract_entry_exit(pos)
+            strategy_signals[name] = {"buy": buy_sig, "sell": sell_sig}
+        except Exception:
+            pass
+
+    if not strategy_signals:
+        return None
+
+    names = list(strategy_signals.keys())
+
+    # ── 2. 跑 N×N 組合 ────────────────────────────────────────────────────────
+    best_return = -np.inf
+    best_combo  = None
+    matrix      = {}   # {(buy_name, sell_name): total_return}
+
+    for buy_name in names:
+        for sell_name in names:
+            try:
+                res = _simulate(df,
+                                strategy_signals[buy_name]["buy"],
+                                strategy_signals[sell_name]["sell"])
+                ret = res["total_return"]
+                matrix[(buy_name, sell_name)] = ret
+                if ret > best_return:
+                    best_return = ret
+                    best_combo  = (buy_name, sell_name, res)
+            except Exception:
+                matrix[(buy_name, sell_name)] = float("nan")
+
+    if best_combo is None:
+        return None
+
+    buy_name, sell_name, best_res = best_combo
+    best_res["buy_hold_return"] = bh_full
+    best_res["buy_strategy"]    = buy_name
+    best_res["sell_strategy"]   = sell_name
+    best_res["combo_matrix"]    = matrix
+    best_res["strategy_names"]  = names
+    return best_res
 
 
 def run_portfolio_simulation(
